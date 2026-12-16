@@ -1,0 +1,21 @@
+[package]
+name = "tmuxdeck"
+version = "0.1.0"
+edition = "2024"
+description = "OpenDeck plugin: tmux windows and their AI agents on Stream Deck keys"
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+log = "0.4"
+openaction = "2.8"
+resvg = { version = "0.45", default-features = false, features = ["text"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+simplelog = "0.12"
+ttf-parser = "0.25"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[profile.release]
+strip = true

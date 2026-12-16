@@ -1,0 +1,23 @@
+{
+	"Name": "tmux deck",
+	"Description": "Shows tmux windows and the AI agents running in them",
+	"Author": "marcinburzynski",
+	"Version": "0.1.0",
+	"CodePathLin": "bin/tmuxdeck",
+	"Icon": "icons/plugin",
+	"Category": "tmux",
+	"CategoryIcon": "icons/plugin",
+	"OS": [{ "Platform": "linux" }],
+	"Actions": [
+		{
+			"Name": "tmux window",
+			"UUID": "me.burza.tmuxdeck.window",
+			"Icon": "icons/plugin",
+			"Tooltip": "Put this on every free key: the keys fill up with your tmux windows, oldest first",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": false,
+			"UserTitleEnabled": false,
+			"States": [{ "Image": "icons/plugin", "ShowTitle": false }]
+		}
+	]
+}

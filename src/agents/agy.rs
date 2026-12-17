@@ -4,14 +4,17 @@
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
+use serde_json::Value;
 
 use super::{Context, Reading, Status, home, open_db};
-use crate::proc;
+use crate::proc::{self, Processes};
 
 /// `CORTEX_STEP_STATUS_WAITING`: the step needs an answer or a permission.
 const STEP_WAITING: i64 = 9;
+/// Step type of a response of the model.
+const STEP_RESPONSE: i64 = 15;
 
-pub fn read(pid: i32) -> Reading {
+pub fn read(pid: i32, processes: &Processes) -> Reading {
 	let root = home(".gemini/antigravity-cli");
 	let files = proc::open_files(pid);
 	let ids = |dir: &str, extension: &str| -> Vec<String> {
@@ -30,8 +33,25 @@ pub fn read(pid: i32) -> Reading {
 
 	let summary = summary(&root.join("conversation_summaries.db"), &main);
 	let subagents = open.iter().filter(|id| **id != main).count();
+	let commands = processes.with_env(pid, "ANTIGRAVITY_CONVERSATION_ID", &main);
+	let activity = summary.as_ref().map(|(activity, _)| *activity);
+	let shells = match activity {
+		_ if commands.is_empty() => 0,
+		// Between turns, nothing runs in the foreground.
+		Some(Activity::Idle | Activity::Background) => commands.len(),
+		_ => {
+			// Once the model has responded again, it is no longer waiting for the commands from before.
+			let response = last_response(&database(&main)).unwrap_or(-1);
+			commands.iter().filter(|&&command| step(command).is_some_and(|step| step < response)).count()
+		}
+	};
 	let running = subagents > 0
-		|| summary.as_ref().map_or_else(|| open.contains(&main), |(running, _)| *running);
+		|| match activity {
+			Some(Activity::Idle) => false,
+			Some(Activity::Background) => shells == 0,
+			Some(Activity::Running) => true,
+			None => open.contains(&main),
+		};
 	let status = if !running {
 		Status::Idle
 	} else if open.iter().any(|id| last_step_status(&database(id)) == Some(STEP_WAITING)) {
@@ -42,18 +62,34 @@ pub fn read(pid: i32) -> Reading {
 	Reading {
 		status,
 		context: context(&database(&main)),
+		shells,
 		title: summary.map(|(_, title)| title),
 	}
 }
 
-/// Whether a conversation is running, and its title.
-fn summary(summaries: &Path, conversation: &str) -> Option<(bool, String)> {
+#[derive(Clone, Copy)]
+enum Activity {
+	Idle,
+	/// Between turns, but something that it started is still running.
+	Background,
+	Running,
+}
+
+/// What a conversation is doing, and its title.
+fn summary(summaries: &Path, conversation: &str) -> Option<(Activity, String)> {
 	open_db(summaries)?
 		.query_row(
-			"select status != 'CASCADE_RUN_STATUS_IDLE' or not_fully_idle, title
+			"select status != 'CASCADE_RUN_STATUS_IDLE', not_fully_idle, title
 			 from conversation_summaries where conversation_id = ?1",
 			[conversation],
-			|row| Ok((row.get(0)?, row.get(1)?)),
+			|row| {
+				let activity = match (row.get(0)?, row.get(1)?) {
+					(true, _) => Activity::Running,
+					(false, true) => Activity::Background,
+					(false, false) => Activity::Idle,
+				};
+				Ok((activity, row.get(2)?))
+			},
 		)
 		.optional()
 		.ok()?
@@ -63,6 +99,19 @@ fn last_step_status(conversation: &Path) -> Option<i64> {
 	open_db(conversation)?
 		.query_row("select status from steps order by idx desc limit 1", [], |row| row.get(0))
 		.ok()
+}
+
+/// Index of the last step in which the model responded.
+fn last_response(conversation: &Path) -> Option<i64> {
+	open_db(conversation)?
+		.query_row("select max(idx) from steps where step_type = ?1", [STEP_RESPONSE], |row| row.get(0))
+		.ok()
+}
+
+/// Index of the step that started a command.
+fn step(command: i32) -> Option<i64> {
+	let metadata = proc::env(command, "ANTIGRAVITY_SOURCE_METADATA")?;
+	serde_json::from_str::<Value>(&metadata).ok()?["stepIndex"].as_i64()
 }
 
 fn context(conversation: &Path) -> Option<Context> {

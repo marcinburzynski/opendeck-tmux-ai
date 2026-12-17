@@ -16,6 +16,7 @@ serde_json = "1"
 simplelog = "0.12"
 ttf-parser = "0.25"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+notify = { version = "9", default-features = false }
 
 [profile.release]
 strip = true

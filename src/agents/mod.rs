@@ -22,14 +22,17 @@ pub enum Kind {
 impl Kind {
 	pub const ALL: [Kind; 4] = [Kind::Claude, Kind::Codex, Kind::OpenCode, Kind::Agy];
 
+	pub fn command(self) -> &'static str {
+		match self {
+			Kind::Claude => "claude",
+			Kind::Codex => "codex",
+			Kind::OpenCode => "opencode",
+			Kind::Agy => "agy",
+		}
+	}
+
 	pub fn from_command(command: &str) -> Option<Self> {
-		Some(match command {
-			"claude" => Kind::Claude,
-			"codex" => Kind::Codex,
-			"opencode" => Kind::OpenCode,
-			"agy" => Kind::Agy,
-			_ => return None,
-		})
+		Self::ALL.into_iter().find(|kind| kind.command() == command)
 	}
 }
 
@@ -58,6 +61,8 @@ pub struct Agent {
 	pub kind: Kind,
 	pub status: Status,
 	pub context: Option<Context>,
+	/// Shell commands that run in the background.
+	pub shells: usize,
 }
 
 /// What a reader found out about one agent process.
@@ -65,6 +70,7 @@ pub struct Agent {
 pub struct Reading {
 	status: Status,
 	context: Option<Context>,
+	shells: usize,
 	/// Name of the chat. None until the agent has come up with one.
 	title: Option<String>,
 }
@@ -83,17 +89,19 @@ impl Readers {
 		panes
 			.iter()
 			.filter_map(|pane| {
-				let (kind, pid) = processes.find_agent(pane.pid)?;
+				// The closest one: agents started by another agent are ignored.
+				let (kind, pid) = processes.find(pane.pid, Kind::from_command)?;
 				let reading = match kind {
-					Kind::Claude => self.claude.read(pid),
+					Kind::Claude => self.claude.read(pid, pane, processes),
 					Kind::Codex => self.codex.read(pid, pane, processes),
 					Kind::OpenCode => self.opencode.read(pid, pane, processes),
-					Kind::Agy => agy::read(pid),
+					Kind::Agy => agy::read(pid, processes),
 				};
 				let agent = Agent {
 					kind,
 					status: reading.status,
 					context: reading.context,
+					shells: reading.shells,
 				};
 				Some((agent, reading.title.filter(|title| !title.trim().is_empty())))
 			})
@@ -107,11 +115,11 @@ impl Readers {
 	}
 }
 
-fn home(path: &str) -> PathBuf {
+pub fn home(path: &str) -> PathBuf {
 	PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(path)
 }
 
-fn open_db(path: &std::path::Path) -> Option<rusqlite::Connection> {
+pub fn open_db(path: &std::path::Path) -> Option<rusqlite::Connection> {
 	let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
 	db.busy_timeout(std::time::Duration::from_millis(100)).ok()?;
 	Some(db)

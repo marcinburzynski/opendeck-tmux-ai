@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
-use resvg::tiny_skia::{Pixmap, PixmapPaint, Transform};
+use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PremultipliedColorU8, Transform};
 use resvg::usvg::{Options, Tree, fontdb};
 
 use crate::agents::{Agent, Context, Kind, Status};
+use crate::nvim::{Changes, Nvim};
+use crate::sky;
+use crate::usage::{Meter, State, Usage};
 
-const SIZE: u32 = 144;
+pub const SIZE: u32 = 144;
 const LOGO: u32 = 50;
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSans-Bold.ttf");
 
@@ -17,22 +20,27 @@ const GREEN: &str = "#3ddc84";
 const AMBER: &str = "#ffb000";
 const RED: &str = "#ff5449";
 const GREY: &str = "#8b93a7";
+const CYAN: &str = "#2fd6c8";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Tile {
 	/// A key without a window.
-	Empty,
+	Sky(sky::Frame),
 	Window {
 		/// `session:index`, as in tmux targets.
 		target: String,
 		name: String,
 		on_screen: bool,
 		agent: Option<Agent>,
+		/// Not shown if there is an agent.
+		nvim: Option<Nvim>,
 		/// Whether a question is in the bright half of its blink.
 		lit: bool,
 	},
 	/// Key that flips to the next page when there are more windows than keys.
 	More { page: usize, pages: usize },
+	/// Usage limits of an agent.
+	Usage(Usage),
 }
 
 static OPTIONS: LazyLock<Options<'static>> = LazyLock::new(|| {
@@ -60,6 +68,8 @@ static LOGOS: LazyLock<HashMap<Kind, Pixmap>> = LazyLock::new(|| {
 		.collect()
 });
 
+static NVIM_LOGO: LazyLock<Pixmap> = LazyLock::new(|| rasterize(include_str!("../assets/logos/nvim.svg"), LOGO));
+
 /// Render an SVG into a square image.
 fn rasterize(svg: &str, size: u32) -> Pixmap {
 	let tree = Tree::from_str(svg, &OPTIONS).expect("generated SVG is valid");
@@ -71,10 +81,31 @@ fn rasterize(svg: &str, size: u32) -> Pixmap {
 
 impl Tile {
 	pub fn png(&self) -> Vec<u8> {
-		let mut pixmap = rasterize(&self.svg(), SIZE);
-		if let Tile::Window { agent: Some(agent), .. } = self {
-			let logo = LOGOS[&agent.kind].as_ref();
-			pixmap.draw_pixmap(10, 10, logo, &PixmapPaint::default(), Transform::identity(), None);
+		let mut pixmap = match self {
+			Tile::Sky(frame) => {
+				let mut pixmap = Pixmap::new(SIZE, SIZE).expect("size is not zero");
+				for (pixel, [r, g, b]) in pixmap.pixels_mut().iter_mut().zip(frame.pixels()) {
+					*pixel = PremultipliedColorU8::from_rgba(r, g, b, 255).expect("opaque colours are always valid");
+				}
+				pixmap
+			}
+			_ => rasterize(&self.svg(), SIZE),
+		};
+		let logo = match self {
+			Tile::Window { agent: Some(agent), .. } => Some(&LOGOS[&agent.kind]),
+			Tile::Window { nvim: Some(_), .. } => Some(&*NVIM_LOGO),
+			Tile::Usage(usage) => Some(&LOGOS[&usage.kind]),
+			_ => None,
+		};
+		if let Some(logo) = logo {
+			// Rings need more room than status icons.
+			let scale = if matches!(self, Tile::Usage(_)) { 0.7 } else { 1.0 };
+			let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+			pixmap.draw_pixmap(0, 0, logo.as_ref(), &paint, Transform::from_row(scale, 0.0, 0.0, scale, 10.0, 10.0), None);
+		}
+		if let Tile::Window { agent: Some(Agent { shells: shells @ 1.., .. }), on_screen, .. } = self {
+			let badge = rasterize(&svg(&shell_badge(*shells, background(*on_screen))), SIZE);
+			pixmap.draw_pixmap(0, 0, badge.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
 		}
 		pixmap.encode_png().expect("encoding to memory does not fail")
 	}
@@ -86,14 +117,32 @@ impl Tile {
 
 	fn svg(&self) -> String {
 		let body = match self {
-			Tile::Empty => String::new(),
+			Tile::Sky(_) => String::new(),
 			Tile::More { page, pages } => format!(
 				r##"<path d="M54 34l36 32-36 32" fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>{}"##,
 				text(72, 130, 24, GREY, &format!("{page}/{pages}"))
 			),
-			Tile::Window { target, name, on_screen, agent, lit } => {
+			Tile::Usage(usage) => {
+				let frame = r##"<rect x="3" y="3" width="138" height="138" rx="16" fill="#14161c" stroke="#2b2f3a" stroke-width="6"/>"##;
+				let content = match &usage.state {
+					State::Unknown => label("press to load", 56, 134),
+					State::Asking => text(72, 106, 28, GREY, "…"),
+					State::Failed => label("no data", 56, 134),
+					State::Known { meters, .. } if meters.is_empty() => label("no limits", 56, 134),
+					State::Known { meters, reset, asking, stale } => {
+						let reset = match reset {
+							_ if *asking => text(28, 80, 28, "#fff", "…"),
+							Some(reset) => text(28, 68, 14, GREY, "in") + &text(28, 88, 18, GREY, reset),
+							None => String::new(),
+						};
+						rings(meters, *stale) + &reset + &percentages(meters, *stale)
+					}
+				};
+				format!("{frame}{content}")
+			}
+			Tile::Window { target, name, on_screen, agent, nvim, lit } => {
 				let asking = agent.as_ref().is_some_and(|a| a.status == Status::Question);
-				let background = if *on_screen { "#24324f" } else { "#14161c" };
+				let background = background(*on_screen);
 				let border = match (asking && *lit, *on_screen) {
 					(true, _) => AMBER,
 					(false, true) => "#6ea0ff",
@@ -102,15 +151,21 @@ impl Tile {
 				let mut body = format!(
 					r#"<rect x="3" y="3" width="138" height="138" rx="16" fill="{background}" stroke="{border}" stroke-width="6"/>"#
 				);
-				match agent {
-					Some(agent) => {
+				match (agent, nvim) {
+					(Some(agent), _) => {
 						body += &status_icon(agent.status, *lit);
 						body += &label(name, 64, if agent.context.is_some() { 108 } else { 134 });
 						if let Some(context) = agent.context {
 							body += &context_bar(context);
 						}
 					}
-					None => {
+					(None, Some(nvim)) => {
+						if let Some(changes) = nvim.changes {
+							body += &changed_lines(changes);
+						}
+						body += &label(name, 64, 134);
+					}
+					(None, None) => {
 						body += &text(72, 36, 24, GREY, &fit(target, 24, 124.0));
 						body += &label(name, 44, 132);
 					}
@@ -118,10 +173,28 @@ impl Tile {
 				body
 			}
 		};
-		format!(
-			r##"<svg xmlns="http://www.w3.org/2000/svg" width="{SIZE}" height="{SIZE}"><rect width="{SIZE}" height="{SIZE}" fill="#000"/>{body}</svg>"##
-		)
+		svg(&format!(r##"<rect width="{SIZE}" height="{SIZE}" fill="#000"/>{body}"##))
 	}
+}
+
+fn svg(body: &str) -> String {
+	format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{SIZE}" height="{SIZE}">{body}</svg>"#)
+}
+
+fn background(on_screen: bool) -> &'static str {
+	if on_screen { "#24324f" } else { "#14161c" }
+}
+
+/// A shell prompt with the number of commands in the background, on the lower corner of the logo.
+fn shell_badge(shells: usize, background: &str) -> String {
+	let count = if shells > 9 { "9+".into() } else { shells.to_string() };
+	let width = if shells > 9 { 46 } else { 34 };
+	let left = 68 - width;
+	format!(
+		r##"<rect x="{left}" y="40" width="{width}" height="24" rx="8" fill="{CYAN}" stroke="{background}" stroke-width="3"/><path d="M{} 47l5 5-5 5" fill="none" stroke="#06201e" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>{}"##,
+		left + 7,
+		text(left + 15 + (width - 18) / 2, 59, 19, "#06201e", &count)
+	)
 }
 
 fn status_icon(status: Status, lit: bool) -> String {
@@ -148,13 +221,80 @@ fn status_icon(status: Status, lit: bool) -> String {
 	}
 }
 
-fn context_bar(context: Context) -> String {
-	let ratio = (context.used as f64 / context.window.max(1) as f64).min(1.0);
-	let color = match ratio {
+/// Added lines above removed ones, in the corner where agents have their status.
+fn changed_lines(changes: Changes) -> String {
+	let line = |y, sign, count, color| {
+		let content = format!("{sign}{}", tokens(count));
+		let size = [26, 22, 18].into_iter().find(|&size| width(&content, size) <= 68.0).unwrap_or(16);
+		text(99, y, size, if count > 0 { color } else { GREY }, &content)
+	};
+	line(32, '+', changes.added, GREEN) + &line(58, '−', changes.removed, RED)
+}
+
+/// One ring per limit, the first one outside. A closed ring is a limit that is used up.
+fn rings(meters: &[Meter], stale: bool) -> String {
+	const RADIUS: f32 = 42.0;
+	let pitch = (36.0 / meters.len() as f32).min(12.0);
+	let thickness = pitch - 2.5;
+	let ring = |(i, meter): (usize, &Meter)| {
+		let radius = RADIUS - thickness / 2.0 - i as f32 * pitch;
+		let circle = |color, dashes: &str| {
+			format!(
+				r#"<circle cx="93" cy="53" r="{radius}" fill="none" stroke="{color}" stroke-width="{thickness}" transform="rotate(-90 93 53)" {dashes}/>"#
+			)
+		};
+		let length = std::f32::consts::TAU * radius;
+		let color = if stale { GREY } else { level(f64::from(meter.percent) / 100.0) };
+		let used = match meter.percent {
+			0 => String::new(),
+			100.. => circle(color, ""),
+			// Round ends stick out of the dash. Keep them inside of what is used, so that 95% does not look like 100%.
+			percent => {
+				let dash = (length * f32::from(percent) / 100.0 - thickness).max(0.01);
+				let offset = -thickness / 2.0;
+				circle(
+					color,
+					&format!(r#"stroke-linecap="round" stroke-dasharray="{dash} {length}" stroke-dashoffset="{offset}""#),
+				)
+			}
+		};
+		circle("#3a4050", "") + &used
+	};
+	meters.iter().enumerate().map(ring).collect()
+}
+
+/// A column per limit, in the order of the rings.
+fn percentages(meters: &[Meter], stale: bool) -> String {
+	let column_width = 130 / meters.len() as u32;
+	let fitting = |content: &str, sizes: &[u32]| {
+		sizes.iter().copied().find(|&size| width(content, size) <= column_width as f32 - 3.0)
+	};
+	// All numbers get the size of the widest one, and lose their % if it would make them too small.
+	let widest = meters.iter().map(|meter| meter.percent).max().unwrap_or_default();
+	let (size, sign) = fitting(&format!("{widest}%"), &[22, 20, 18, 16])
+		.map_or_else(|| (fitting(&widest.to_string(), &[20, 18, 16]).unwrap_or(14), ""), |size| (size, "%"));
+	let color = if stale { GREY } else { "#fff" };
+	let column = |(i, meter): (usize, &Meter)| {
+		let x = 7 + column_width * i as u32 + column_width / 2;
+		let label_size = fitting(&meter.label, &[16, 15, 14, 13]).unwrap_or(12);
+		let label = fit(&meter.label, label_size, column_width as f32);
+		text(x, 112, label_size, GREY, &label) + &text(x, 132, size, color, &format!("{}{sign}", meter.percent))
+	};
+	meters.iter().enumerate().map(column).collect()
+}
+
+/// Colour for how full something is.
+fn level(ratio: f64) -> &'static str {
+	match ratio {
 		r if r >= 0.85 => RED,
 		r if r >= 0.6 => AMBER,
 		_ => GREEN,
-	};
+	}
+}
+
+fn context_bar(context: Context) -> String {
+	let ratio = (context.used as f64 / context.window.max(1) as f64).min(1.0);
+	let color = level(ratio);
 	let numbers = format!("{}/{}", tokens(context.used), tokens(context.window));
 	format!(
 		r##"{}<rect x="12" y="127" width="120" height="8" rx="4" fill="#3a4050"/><rect x="12" y="127" width="{:.0}" height="8" rx="4" fill="{color}"/>"##,
@@ -300,6 +440,15 @@ mod tests {
 			name: name.into(),
 			on_screen,
 			agent,
+			nvim: None,
+			lit: true,
+		};
+		let editor = |name: &str, on_screen, changes: Option<(u64, u64)>| Tile::Window {
+			target: "0:1".into(),
+			name: name.into(),
+			on_screen,
+			agent: None,
+			nvim: Some(Nvim { changes: changes.map(|(added, removed)| Changes { added, removed }) }),
 			lit: true,
 		};
 		let agent = |kind, status, used, window| {
@@ -307,15 +456,24 @@ mod tests {
 				kind,
 				status,
 				context: Some(Context { used, window }),
+				shells: 0,
 			})
 		};
+		let shells = |shells, agent: Option<Agent>| agent.map(|agent| Agent { shells, ..agent });
 		let question = window("LSP status and BrowserMCP installation", false, agent(Kind::OpenCode, Status::Question, 24_150, 1_000_000));
 		let mut dark = question.clone();
 		if let Tile::Window { lit, .. } = &mut dark {
 			*lit = false;
 		}
+		let usage = |kind, meters: &[(&str, u8)], reset: Option<&str>, stale| {
+			let meters = meters.iter().map(|&(label, percent)| Meter { label: label.into(), percent }).collect();
+			Tile::Usage(Usage { kind, state: State::Known { meters, reset: reset.map(Into::into), asking: stale, stale } })
+		};
 		let tiles = [
-			window("nvim", false, None),
+			editor("FAM-861_pass_details_page", false, Some((30, 2))),
+			editor("main", true, Some((0, 0))),
+			editor("fix/a-very-long-branch-name-that-does-not-fit", false, Some((1_234, 987))),
+			editor("notes", false, None),
 			window("just", true, None),
 			window("a <long> & odd name", false, None),
 			window("PTD-M2 event link state duplication", false, agent(Kind::Claude, Status::Idle, 71_738, 1_000_000)),
@@ -324,9 +482,21 @@ mod tests {
 			window("Review Refi PR 683", false, agent(Kind::Agy, Status::Running { subagents: 12 }, 25_973, 512_000)),
 			question,
 			dark,
-			window("fresh", false, Some(Agent { kind: Kind::Codex, status: Status::Idle, context: None })),
+			window("fresh", false, Some(Agent { kind: Kind::Codex, status: Status::Idle, context: None, shells: 0 })),
+			window("Pass details toggle", false, shells(1, agent(Kind::Claude, Status::Idle, 71_738, 1_000_000))),
+			window("Background script count indicator", true, shells(2, agent(Kind::Codex, Status::Running { subagents: 0 }, 640_000, 1_000_000))),
+			window("Review Refi PR 683", false, shells(3, agent(Kind::OpenCode, Status::Running { subagents: 12 }, 25_973, 512_000))),
+			window("Dev servers", true, shells(12, agent(Kind::Agy, Status::Question, 25_973, 512_000))),
 			Tile::More { page: 1, pages: 2 },
-			Tile::Empty,
+			Tile::Sky(sky::Frame::new(1, (0, 0), 0.0, &[])),
+			usage(Kind::Claude, &[("5h", 24), ("7d", 10)], Some("3d"), false),
+			usage(Kind::Codex, &[("5h", 1), ("7d", 49)], Some("2d"), false),
+			usage(Kind::OpenCode, &[("5h", 100), ("7d", 95), ("30d", 62)], Some("47m"), false),
+			usage(Kind::Agy, &[("5h", 0), ("5h*", 35), ("7d", 87), ("7d*", 0)], Some("11h"), false),
+			usage(Kind::Agy, &[("5h", 100), ("5h*", 100), ("7d", 100), ("7d*", 100)], Some("11h"), true),
+			Tile::Usage(Usage { kind: Kind::Claude, state: State::Unknown }),
+			Tile::Usage(Usage { kind: Kind::Codex, state: State::Failed }),
+			usage(Kind::OpenCode, &[], None, false),
 		];
 		for (i, tile) in tiles.iter().enumerate() {
 			let png = tile.png();

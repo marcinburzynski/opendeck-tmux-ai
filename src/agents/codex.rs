@@ -1,7 +1,7 @@
 //! Codex keeps the rollout files of its thread and of the subagents it spawned open while they are in use.
 //! Either the TUI does so itself, or a background daemon (`codex app-server`) that the threads of many TUIs run in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,7 @@ use super::{Context, Reading, Status, home};
 use crate::proc::{self, Processes};
 use crate::tail::Tail;
 use crate::tmux::Pane;
+use crate::usage::parse_time;
 
 #[derive(Default)]
 struct Rollout {
@@ -31,6 +32,8 @@ struct State {
 	/// Call ID of a question that blocks the turn until its output arrives.
 	blocking_call: Option<String>,
 	context: Option<Context>,
+	/// Tool calls without a result yet, with the Unix time in ms at which they were made.
+	calls: HashMap<String, i64>,
 }
 
 #[derive(Default)]
@@ -45,14 +48,16 @@ impl Reader {
 	pub fn read(&mut self, pid: i32, pane: &Pane, processes: &Processes) -> Reading {
 		self.read_names();
 		let mut open = open_rollouts(pid);
+		// Processes that the thread may run in.
+		let mut hosts = vec![pid];
 		// File names start with their timestamp: the last one is the newest thread.
 		let mut main = open.iter().rfind(|path| !self.state(path).is_subagent).cloned();
 		if main.is_none() {
-			open = processes
+			hosts = processes
 				.named("codex")
 				.filter(|&other| other != pid && proc::args(other).iter().any(|arg| arg == "app-server"))
-				.flat_map(open_rollouts)
 				.collect();
+			open = hosts.iter().copied().flat_map(open_rollouts).collect();
 			main = self.find_shown(pid, pane, &open);
 		}
 		let id = main.as_deref().and_then(thread_id).unwrap_or_default().to_string();
@@ -68,6 +73,13 @@ impl Reader {
 		let default = State::default();
 		let state = main.as_ref().map_or(&default, |path| self.state(path));
 		let context = state.context;
+		// One host can be below another one: count every process once.
+		let shells: HashSet<i32> = hosts
+			.into_iter()
+			.filter(|_| !id.is_empty())
+			.flat_map(|host| processes.with_env(host, "CODEX_THREAD_ID", &id))
+			.filter(|&shell| processes.start_ms(shell).is_some_and(|start| state.in_background(start)))
+			.collect();
 		// Approval prompts are not written to the rollout, but Codex announces them in the terminal title.
 		let status = if pane.title.contains("Action Required") || (is_open && state.asked) {
 			Status::Question
@@ -79,6 +91,7 @@ impl Reader {
 		Reading {
 			status,
 			context,
+			shells: shells.len(),
 			title: self.names.get(&id).cloned().or_else(|| self.shown_name(pane)),
 		}
 	}
@@ -176,16 +189,25 @@ fn thread_id(rollout: &Path) -> Option<&str> {
 }
 
 impl State {
+	/// Whether a command that started at a Unix time in ms, and still runs, has outlived the tool call that started it.
+	fn in_background(&self, start: i64) -> bool {
+		// Commands start at least some milliseconds after their call. Leave room for clocks that are not that exact.
+		const MARGIN: i64 = 500;
+		self.calls.values().all(|call| start < call - MARGIN)
+	}
+
 	fn apply(&mut self, line: &str) {
-		const INTERESTING: [&str; 8] = [
+		const INTERESTING: [&str; 10] = [
 			"\"session_meta\"",
 			"\"task_started\"",
 			"\"task_complete\"",
 			"\"turn_aborted\"",
 			"\"token_count\"",
 			"\"UserMessage\"",
-			"\"request_user_input",
+			"\"function_call\"",
 			"\"function_call_output\"",
+			"\"custom_tool_call\"",
+			"\"custom_tool_call_output\"",
 		];
 		if !INTERESTING.iter().any(|key| line.contains(key)) {
 			return;
@@ -200,7 +222,20 @@ impl State {
 			}
 			return;
 		}
-		match payload["type"].as_str().unwrap_or_default() {
+		let kind = payload["type"].as_str().unwrap_or_default();
+		match (kind, payload["call_id"].as_str()) {
+			("task_started" | "task_complete" | "turn_aborted", _) => self.calls.clear(),
+			("function_call" | "custom_tool_call", Some(call)) => {
+				if let Some(time) = entry["timestamp"].as_str().and_then(parse_time_ms) {
+					self.calls.insert(call.into(), time);
+				}
+			}
+			("function_call_output" | "custom_tool_call_output", Some(call)) => {
+				self.calls.remove(call);
+			}
+			_ => {}
+		}
+		match kind {
 			"task_started" => (self.running, self.asked) = (true, false),
 			"task_complete" => self.running = false,
 			"turn_aborted" => (self.running, self.asked) = (false, false),
@@ -232,6 +267,11 @@ impl State {
 	}
 }
 
+/// Unix time in ms of a UTC timestamp like `2026-12-17T09:59:28.123Z`.
+fn parse_time_ms(time: &str) -> Option<i64> {
+	Some(parse_time(time)? * 1000 + time.get(20..23)?.parse::<i64>().ok()?)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -261,6 +301,23 @@ mod tests {
 		assert_eq!(s.context, Some(Context { used: 9, window: 100 }));
 		s.apply(&event(r#"{"type":"task_started"}"#));
 		assert!(!s.asked);
+	}
+
+	#[test]
+	fn tells_background_from_foreground() {
+		let line = |time: &str, payload: &str| {
+			format!(r#"{{"timestamp":"1970-01-01T00:00:{time}Z","type":"response_item","payload":{payload}}}"#)
+		};
+		let mut s = State::default();
+		s.apply(&line("10.000", r#"{"type":"custom_tool_call","name":"exec","call_id":"a"}"#));
+		assert!(!s.in_background(10_010));
+		// The call returned while its command was still running.
+		s.apply(&line("11.000", r#"{"type":"custom_tool_call_output","call_id":"a"}"#));
+		assert!(s.in_background(10_010));
+		s.apply(&line("13.250", r#"{"type":"function_call","name":"exec_command","call_id":"b"}"#));
+		assert!(s.in_background(10_010) && !s.in_background(13_250));
+		s.apply(&line("14.000", r#"{"type":"turn_aborted"}"#));
+		assert!(s.in_background(13_250));
 	}
 
 	#[test]

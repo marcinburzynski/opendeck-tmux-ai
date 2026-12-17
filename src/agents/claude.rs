@@ -1,6 +1,8 @@
 //! Claude Code: `~/.claude/sessions/<pid>.json` has the live status, the session transcript has token usage.
+//! Shell commands are child processes that write to `<task ID>.output`; the transcript has the IDs of those in the background.
+//! A terminal can also show a background session, which runs in another process and has a session file of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,11 +11,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Context, Reading, Status, home};
+use crate::proc::{self, Processes};
 use crate::tail::Tail;
+use crate::tmux::Pane;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Session {
+	#[serde(default)]
+	pid: i32,
 	session_id: String,
 	#[serde(default)]
 	started_at: u64,
@@ -21,6 +27,10 @@ struct Session {
 	status: String,
 	name: Option<String>,
 	name_source: Option<String>,
+	/// Set on background sessions.
+	job_id: Option<String>,
+	/// Background session that this one made way for in its terminal.
+	parked_job_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -29,25 +39,36 @@ struct Transcript {
 	tail: Tail,
 	used: u64,
 	model: String,
+	/// Task IDs of commands that were started in or moved to the background.
+	background: HashSet<String>,
 	seen: bool,
 }
 
 #[derive(Default)]
 pub struct Reader {
 	transcripts: HashMap<String, Transcript>,
+	/// Task IDs of background commands that are running. They can outlive the transcript that mentions them.
+	shells: HashSet<String>,
+	/// The same, as far as they were seen since the last poll.
+	seen_shells: HashSet<String>,
 }
 
 impl Reader {
-	pub fn read(&mut self, pid: i32) -> Reading {
-		let Some(session) = fs::read(home(&format!(".claude/sessions/{pid}.json")))
-			.ok()
-			.and_then(|json| serde_json::from_slice::<Session>(&json).ok())
-		else {
+	pub fn read(&mut self, pid: i32, pane: &Pane, processes: &Processes) -> Reading {
+		let Some(mut session) = read_session(&home(&format!(".claude/sessions/{pid}.json"))) else {
 			return Reading::default();
 		};
+		if let Some(job) = session.parked_job_id.take() {
+			match shown_job(background_sessions(), &job, &pane.title).or_else(|| stopped_job(&job)) {
+				Some(shown) => session = shown,
+				// The parked session is not what the terminal shows.
+				None => return Reading::default(),
+			}
+		}
 		let transcript = self.transcript(&session.session_id);
 		let status = match session.status.as_str() {
-			"idle" => Status::Idle,
+			// "shell" is idle with commands in the background.
+			"idle" | "shell" => Status::Idle,
 			"waiting" => Status::Question,
 			"busy" => Status::Running {
 				subagents: transcript
@@ -61,9 +82,19 @@ impl Reader {
 			used: t.used,
 			window: context_window(&t.model, t.used),
 		});
+		let in_background = transcript.map(|t| t.background.clone()).unwrap_or_default();
+		let shells: Vec<String> = processes
+			.children(session.pid)
+			.iter()
+			.filter_map(|&child| task_id(&proc::stdout(child)?))
+			// Nothing runs in the foreground of an idle session.
+			.filter(|id| status == Status::Idle || in_background.contains(id) || self.shells.contains(id))
+			.collect();
+		self.seen_shells.extend(shells.iter().cloned());
 		Reading {
 			status,
 			context,
+			shells: shells.len(),
 			// A derived name is only a placeholder made from the directory.
 			title: session.name.filter(|_| session.name_source.as_deref() != Some("derived")),
 		}
@@ -83,8 +114,12 @@ impl Reader {
 		}
 		let t = self.transcripts.get_mut(session)?;
 		t.seen = true;
-		let (used, model) = (&mut t.used, &mut t.model);
-		if !t.tail.read(&t.path, |line| parse_line(line, used, model)) {
+		let (used, model, background) = (&mut t.used, &mut t.model, &mut t.background);
+		let parse = |line: &str| {
+			parse_line(line, used, model);
+			background.extend(background_task(line));
+		};
+		if !t.tail.read(&t.path, parse) {
 			*t = Transcript { path: std::mem::take(&mut t.path), seen: true, ..Default::default() };
 		}
 		Some(t)
@@ -92,7 +127,62 @@ impl Reader {
 
 	pub fn end_poll(&mut self) {
 		self.transcripts.retain(|_, t| std::mem::take(&mut t.seen));
+		self.shells = std::mem::take(&mut self.seen_shells);
 	}
+}
+
+fn read_session(path: &Path) -> Option<Session> {
+	serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Background sessions whose process is alive.
+fn background_sessions() -> Vec<Session> {
+	fs::read_dir(home(".claude/sessions"))
+		.into_iter()
+		.flatten()
+		.flatten()
+		.map(|entry| entry.path())
+		.filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+		.filter_map(|path| read_session(&path))
+		.filter(|s| s.job_id.is_some() && Path::new(&format!("/proc/{}", s.pid)).exists())
+		.collect()
+}
+
+/// The background session in a terminal: the one named in the terminal title, as the user may have moved on to another
+/// one since the terminal's own session was parked for `job`. Otherwise `job` itself.
+fn shown_job(mut sessions: Vec<Session>, job: &str, title: &str) -> Option<Session> {
+	// The title is the session's name after a status symbol.
+	let plain = |text: &str| text.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_end().to_string();
+	let title = plain(title);
+	let is_job = |s: &Session| s.job_id.as_deref() == Some(job);
+	let is_named = |s: &Session| !title.is_empty() && s.name.as_deref().is_some_and(|name| plain(name) == title);
+	let index = sessions
+		.iter()
+		.position(|s| is_job(s) && is_named(s))
+		.or_else(|| sessions.iter().position(is_named))
+		.or_else(|| sessions.iter().position(is_job))?;
+	Some(sessions.swap_remove(index))
+}
+
+/// A background session whose process has ended, which happens some time after it has finished its work.
+fn stopped_job(job: &str) -> Option<Session> {
+	let session = read_session(&home(&format!(".claude/jobs/{job}/state.json")))?;
+	Some(Session { status: "idle".into(), ..session })
+}
+
+/// `<temporary directory>/tasks/<task ID>.output`
+fn task_id(output: &Path) -> Option<String> {
+	let is_task = output.extension()? == "output" && output.parent()?.file_name()? == "tasks";
+	is_task.then(|| output.file_stem()?.to_str().map(Into::into))?
+}
+
+/// Task ID in the result of a command that was started in or moved to the background.
+fn background_task(line: &str) -> Option<String> {
+	if !line.contains("\"backgroundTaskId\"") {
+		return None;
+	}
+	let entry: Value = serde_json::from_str(line).ok()?;
+	entry["toolUseResult"]["backgroundTaskId"].as_str().map(Into::into)
 }
 
 fn parse_line(line: &str, used: &mut u64, model: &mut String) {
@@ -194,6 +284,38 @@ mod tests {
 			100
 		);
 		assert_eq!(feed(r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":30}}"#), 30);
+	}
+
+	#[test]
+	fn recognises_background_commands() {
+		let result = r#"{"type":"user","toolUseResult":{"stdout":"","backgroundTaskId":"b1"}}"#;
+		assert_eq!(background_task(result).as_deref(), Some("b1"));
+		// A file that the agent has read.
+		assert_eq!(background_task(r#"{"toolUseResult":{"stdout":"{\"backgroundTaskId\":\"b1\"}"}}"#), None);
+		assert_eq!(task_id(Path::new("/tmp/claude-1/-x/s/tasks/b1.output")).as_deref(), Some("b1"));
+		assert_eq!(task_id(Path::new("/x/b1.output")), None);
+		assert_eq!(task_id(Path::new("socket:[1]")), None);
+	}
+
+	#[test]
+	fn finds_the_background_session_in_a_terminal() {
+		let sessions = || {
+			[("a", "Fix bug"), ("b", "Add tile"), ("c", "Add tile"), ("d", "d")]
+				.map(|(id, name)| {
+					let json = format!(r#"{{"sessionId":"{id}","jobId":"{id}","name":"{name}"}}"#);
+					serde_json::from_str::<Session>(&json).unwrap()
+				})
+				.into()
+		};
+		let shown = |job, title| shown_job(sessions(), job, title).map(|s| s.session_id);
+		assert_eq!(shown("a", "✳ Fix bug").as_deref(), Some("a"));
+		assert_eq!(shown("c", "⠂ Add tile").as_deref(), Some("c"));
+		// Moved on to another session.
+		assert_eq!(shown("c", "✳ Fix bug").as_deref(), Some("a"));
+		// No name in the title yet.
+		assert_eq!(shown("d", "✳ Claude Code").as_deref(), Some("d"));
+		assert_eq!(shown("d", "").as_deref(), Some("d"));
+		assert_eq!(shown("gone", "✳ Claude Code"), None);
 	}
 
 	#[test]

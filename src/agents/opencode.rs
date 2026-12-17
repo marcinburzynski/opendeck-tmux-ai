@@ -75,6 +75,7 @@ impl Reader {
 		Reading {
 			status,
 			context,
+			shells: background_shells(db, &session.id, since).unwrap_or(0),
 			title: Some(session.title),
 		}
 	}
@@ -102,6 +103,14 @@ fn busy_children(db: &Connection, session: &str, since: i64) -> rusqlite::Result
 	db.prepare_cached(&format!("select count(*) from session_v2 where parent_id = ?2 and {BUSY}"))?
 		.query_row(params![since, session], |row| row.get::<_, i64>(0))
 		.map(|n| n as usize)
+}
+
+fn background_shells(db: &Connection, session: &str, since: i64) -> rusqlite::Result<usize> {
+	db.prepare_cached(
+		"select count(*) from job where session_id = ?2 and kind = 'shell' and status = 'running' and time_created >= ?1",
+	)?
+	.query_row(params![since, session], |row| row.get::<_, i64>(0))
+	.map(|n| n as usize)
 }
 
 fn has_open_question(db: &Connection, session: &str) -> rusqlite::Result<bool> {
@@ -173,6 +182,19 @@ mod tests {
 		let json = r#"{"model":{"id":"m","providerID":"p"},
 			"tokens":{"input":30,"output":6,"reasoning":50,"cache":{"read":24064,"write":0}}}"#;
 		assert_eq!(parse_usage(json), Some(("p".into(), "m".into(), 24150)));
+	}
+
+	#[test]
+	fn counts_background_shells() {
+		let db = Connection::open_in_memory().unwrap();
+		db.execute_batch(
+			"create table job (session_id, kind, status, time_created);
+			 insert into job values ('a', 'shell', 'running', 110), ('a', 'shell', 'running', 120);
+			 insert into job values ('a', 'shell', 'completed', 110), ('a', 'subagent', 'running', 110);
+			 insert into job values ('a', 'shell', 'running', 50), ('b', 'shell', 'running', 110);",
+		)
+		.unwrap();
+		assert_eq!(background_shells(&db, "a", 100).unwrap(), 2);
 	}
 
 	#[test]

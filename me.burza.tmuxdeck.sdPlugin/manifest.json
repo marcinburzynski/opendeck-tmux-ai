@@ -18,6 +18,16 @@
 			"SupportedInMultiActions": false,
 			"UserTitleEnabled": false,
 			"States": [{ "Image": "icons/plugin", "ShowTitle": false }]
+		},
+		{
+			"Name": "agent usage",
+			"UUID": "me.burza.tmuxdeck.usage",
+			"Icon": "icons/plugin",
+			"Tooltip": "Usage limits of an AI agent. Put this on one key per agent; with fewer keys, press to see the others",
+			"Controllers": ["Keypad"],
+			"SupportedInMultiActions": false,
+			"UserTitleEnabled": false,
+			"States": [{ "Image": "icons/plugin", "ShowTitle": false }]
 		}
 	]
 }

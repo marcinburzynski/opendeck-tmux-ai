@@ -46,7 +46,7 @@ mod tests {
 		let mut seen = Vec::new();
 		write!(file, "one\ntw").unwrap();
 		assert!(tail.read(&path, |l| seen.push(l.trim().to_string())));
-		write!(file, "o\n").unwrap();
+		writeln!(file, "o").unwrap();
 		assert!(tail.read(&path, |l| seen.push(l.trim().to_string())));
 		assert_eq!(seen, ["one", "two"]);
 		File::create(&path).unwrap();
